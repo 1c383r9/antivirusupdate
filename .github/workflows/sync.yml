@@ -1,0 +1,149 @@
+# ESET NOD32 病毒库镜像同步
+#
+# 实际同步逻辑不在本仓库内，每次运行时从私有对象存储拉取并做 sha256 校验。
+# 同步目标与上游来源同样由 Secrets 提供，日志中的敏感输出被重定向到
+# 私有存储，不会出现在本公开仓库的 Actions 日志里。
+#
+# 心跳：每次运行结束都会提交 .github/last-run.txt，保持仓库活跃，
+# 避免 scheduled workflow 因 60 天无活动被自动禁用。
+
+name: mirror-sync
+
+on:
+  schedule:
+    - cron: '40 22 * * *' # UTC 22:40 = 北京时间 06:40
+  workflow_dispatch:
+
+concurrency:
+  group: mirror-sync
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install deps
+        run: python -m pip install --quiet boto3 requests
+
+      - name: Fetch updater
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+        run: |
+          python - <<'PY'
+          import boto3, hashlib, json, os, sys
+
+          s3 = boto3.client(
+              's3',
+              endpoint_url=f"https://{os.environ['R2_ACCOUNT_ID']}.r2.cloudflarestorage.com",
+              aws_access_key_id=os.environ['R2_ACCESS_KEY_ID'],
+              aws_secret_access_key=os.environ['R2_SECRET_ACCESS_KEY'],
+              region_name='auto',
+          )
+          bucket = os.environ['R2_BUCKET_NAME']
+          s3.download_file(bucket, 'private/updater.py', 'updater.py')
+
+          # 完整性校验：与发布时写入的元数据比对 sha256
+          try:
+              meta = json.loads(
+                  s3.get_object(Bucket=bucket, Key='private/updater.meta.json')['Body'].read()
+              )
+          except Exception:
+              print('meta 不存在，跳过校验')
+          else:
+              digest = hashlib.sha256(open('updater.py', 'rb').read()).hexdigest()
+              if digest != meta.get('sha256'):
+                  sys.exit(f'sha256 不匹配: local={digest[:12]} meta={meta.get("sha256", "")[:12]}')
+              print(f"updater 已拉取并校验通过 (source_git={meta.get('source_git', '?')})")
+
+          import ast
+          ast.parse(open('updater.py', encoding='utf-8').read())
+          print('updater 语法检查通过')
+          PY
+
+      - name: Run updater
+        id: updater
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          NOD32_DOWNLOAD_TIMEOUT: '3600'
+          NOD32_DOWNLOAD_WORKERS: '8'
+        run: |
+          code=0
+          python updater.py > updater_run.log 2>&1 || code=$?
+          echo "exitcode=$code" >> "$GITHUB_OUTPUT"
+          exit $code
+
+      - name: Archive run log to private storage
+        if: always()
+        continue-on-error: true
+        env:
+          UPDATER_EXIT: ${{ steps.updater.outputs.exitcode }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+        run: |
+          [ -f updater_run.log ] || exit 0
+          python - <<'PY'
+          import boto3, os, time
+          s3 = boto3.client(
+              's3',
+              endpoint_url=f"https://{os.environ['R2_ACCOUNT_ID']}.r2.cloudflarestorage.com",
+              aws_access_key_id=os.environ['R2_ACCESS_KEY_ID'],
+              aws_secret_access_key=os.environ['R2_SECRET_ACCESS_KEY'],
+              region_name='auto',
+          )
+          key = "private/logs/{}-{}-{}.log".format(
+              time.strftime('%Y%m%d-%H%M', time.gmtime()),
+              os.environ['GITHUB_RUN_ID'],
+              os.environ.get('UPDATER_EXIT', 'na'),
+          )
+          s3.upload_file('updater_run.log', os.environ['R2_BUCKET_NAME'], key)
+          print('log archived')
+          PY
+
+      - name: Notify on failure
+        if: failure()
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          UPDATER_EXIT: ${{ steps.updater.outputs.exitcode }}
+        run: |
+          curl -s --max-time 15 -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+            -d chat_id="${TELEGRAM_CHAT_ID}" \
+            --data-urlencode "text=NOD32 镜像同步失败 (exit=${UPDATER_EXIT:-?}): ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            > /dev/null; true
+
+      - name: Heartbeat
+        if: always()
+        continue-on-error: true
+        env:
+          UPDATER_EXIT: ${{ steps.updater.outputs.exitcode }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          ts=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
+          printf 'last_run: %s\nlast_exit: %s\n' "$ts" "${UPDATER_EXIT:-na}" > .github/last-run.txt
+          git add .github/last-run.txt
+          git commit -m "chore: heartbeat ${ts}" || exit 0
+          git pull --rebase --autostash
+          git push
